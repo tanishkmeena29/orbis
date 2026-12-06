@@ -1,0 +1,12 @@
+{
+  "name": "orbis",
+  "version": "1.0.0",
+  "description": "Orbis — Interactive 3D World Map, Country Dossiers, Landmarks, Locate Drills & UPSC Modern History",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}
