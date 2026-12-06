@@ -4,16 +4,18 @@ const http = require("node:http");
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
-const { DatabaseSync } = require("node:sqlite");
 
 const ROOT_DIR = __dirname;
 const PORT = Number(process.env.PORT) || 8765;
 const HOST = process.env.HOST || "0.0.0.0";
 const DATA_DIR = process.env.DATA_DIR || path.join(ROOT_DIR, "data");
 const DB_PATH = process.env.DB_PATH || path.join(DATA_DIR, "orbis.sqlite");
+const TURSO_DATABASE_URL = (process.env.TURSO_DATABASE_URL || "").trim();
+const TURSO_AUTH_TOKEN = (process.env.TURSO_AUTH_TOKEN || "").trim();
+const USE_TURSO = Boolean(TURSO_DATABASE_URL && TURSO_AUTH_TOKEN);
+
 const SESSION_COOKIE = "orbis_sid";
 const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 30; // 30 days
-
 const RESERVED_ADMIN_KEYS = new Set(["admin", "administrator", "root", "superadmin"]);
 
 const MIME_TYPES = {
@@ -40,48 +42,150 @@ const PUBLIC_FILES = new Set([
   "/assets/logo.svg",
 ]);
 
-fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
-const db = new DatabaseSync(DB_PATH);
-db.exec("PRAGMA journal_mode = WAL;");
-db.exec("PRAGMA foreign_keys = ON;");
+let localDb = null;
+if (!USE_TURSO) {
+  const { DatabaseSync } = require("node:sqlite");
+  fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
+  localDb = new DatabaseSync(DB_PATH);
+  localDb.exec("PRAGMA journal_mode = WAL;");
+  localDb.exec("PRAGMA foreign_keys = ON;");
+}
 
-db.exec(`
-  CREATE TABLE IF NOT EXISTS users (
-    user_key TEXT PRIMARY KEY,
-    username TEXT NOT NULL,
-    canonical_key TEXT NOT NULL UNIQUE,
-    role TEXT NOT NULL DEFAULT 'user',
-    password_hash TEXT NOT NULL,
-    created_at INTEGER NOT NULL
+function getTursoPipelineEndpoint() {
+  return (
+    TURSO_DATABASE_URL.replace(/^libsql:\/\//i, "https://").replace(/\/+$/, "") +
+    "/v2/pipeline"
   );
+}
 
-  CREATE TABLE IF NOT EXISTS user_progress (
-    user_key TEXT PRIMARY KEY REFERENCES users(user_key) ON DELETE CASCADE,
-    data_json TEXT NOT NULL,
-    updated_at INTEGER NOT NULL
-  );
+function encodeTursoArg(val) {
+  if (val === null || val === undefined) return { type: "null" };
+  if (typeof val === "number" && Number.isFinite(val)) {
+    if (Number.isInteger(val)) return { type: "integer", value: String(val) };
+    return { type: "float", value: val };
+  }
+  return { type: "text", value: String(val) };
+}
 
-  CREATE TABLE IF NOT EXISTS sessions (
-    token_hash TEXT PRIMARY KEY,
-    user_key TEXT NOT NULL REFERENCES users(user_key) ON DELETE CASCADE,
-    expires_at INTEGER NOT NULL,
-    created_at INTEGER NOT NULL
-  );
+function decodeTursoCell(cell) {
+  if (!cell || cell.type === "null") return null;
+  if (cell.type === "integer" || cell.type === "float") return Number(cell.value);
+  return cell.value;
+}
 
-  CREATE TABLE IF NOT EXISTS site_state (
-    key TEXT PRIMARY KEY,
-    value_json TEXT NOT NULL,
-    updated_at INTEGER NOT NULL
-  );
+async function tursoPipeline(statements) {
+  const requests = statements.map(({ sql, args = [] }) => ({
+    type: "execute",
+    stmt: {
+      sql,
+      args: args.map(encodeTursoArg),
+    },
+  }));
+  requests.push({ type: "close" });
 
-  CREATE TABLE IF NOT EXISTS audit_log (
-    id TEXT PRIMARY KEY,
-    action TEXT NOT NULL,
-    detail TEXT NOT NULL,
-    actor TEXT NOT NULL,
-    ts INTEGER NOT NULL
-  );
-`);
+  const res = await fetch(getTursoPipelineEndpoint(), {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${TURSO_AUTH_TOKEN}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ requests }),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(`Turso HTTP ${res.status}: ${errText.slice(0, 200)}`);
+  }
+
+  const json = await res.json();
+  const out = [];
+  for (let i = 0; i < statements.length; i++) {
+    const item = json.results && json.results[i];
+    if (!item || item.type === "error") {
+      throw new Error(item?.error?.message || "Turso statement error");
+    }
+    const result = item.response?.result || { cols: [], rows: [] };
+    const colNames = (result.cols || []).map((c) => c.name);
+    const rows = (result.rows || []).map((r) => {
+      const obj = {};
+      for (let c = 0; c < colNames.length; c++) {
+        obj[colNames[c]] = decodeTursoCell(r[c]);
+      }
+      return obj;
+    });
+    out.push(rows);
+  }
+  return out;
+}
+
+async function dbAll(sql, params = []) {
+  if (USE_TURSO) {
+    const [rows] = await tursoPipeline([{ sql, args: params }]);
+    return rows;
+  }
+  return localDb.prepare(sql).all(...params);
+}
+
+async function dbGet(sql, params = []) {
+  if (USE_TURSO) {
+    const [rows] = await tursoPipeline([{ sql, args: params }]);
+    return rows[0] || undefined;
+  }
+  return localDb.prepare(sql).get(...params);
+}
+
+async function dbRun(sql, params = []) {
+  if (USE_TURSO) {
+    await tursoPipeline([{ sql, args: params }]);
+    return;
+  }
+  localDb.prepare(sql).run(...params);
+}
+
+async function initDatabase() {
+  const schemaStatements = [
+    `CREATE TABLE IF NOT EXISTS users (
+      user_key TEXT PRIMARY KEY,
+      username TEXT NOT NULL,
+      canonical_key TEXT NOT NULL UNIQUE,
+      role TEXT NOT NULL DEFAULT 'user',
+      password_hash TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS user_progress (
+      user_key TEXT PRIMARY KEY REFERENCES users(user_key) ON DELETE CASCADE,
+      data_json TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS sessions (
+      token_hash TEXT PRIMARY KEY,
+      user_key TEXT NOT NULL REFERENCES users(user_key) ON DELETE CASCADE,
+      expires_at INTEGER NOT NULL,
+      created_at INTEGER NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS site_state (
+      key TEXT PRIMARY KEY,
+      value_json TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS audit_log (
+      id TEXT PRIMARY KEY,
+      action TEXT NOT NULL,
+      detail TEXT NOT NULL,
+      actor TEXT NOT NULL,
+      ts INTEGER NOT NULL
+    )`,
+  ];
+
+  if (USE_TURSO) {
+    await tursoPipeline(schemaStatements.map((sql) => ({ sql })));
+  } else {
+    for (const sql of schemaStatements) {
+      localDb.exec(sql);
+    }
+  }
+  await seedEnvAdminIfConfigured();
+}
 
 function normalizeUsernameDisplay(raw) {
   return String(raw || "")
@@ -120,50 +224,47 @@ function hashSessionToken(token) {
   return crypto.createHash("sha256").update(String(token)).digest("hex");
 }
 
-function seedEnvAdminIfConfigured() {
+async function seedEnvAdminIfConfigured() {
   const envPass = process.env.ADMIN_PASSWORD;
   if (!envPass || envPass.length < 4) return;
   const rawName = normalizeUsernameDisplay(process.env.ADMIN_USERNAME || "admin") || "admin";
   const userKey = rawName.toLowerCase();
   const canonical = getCanonicalUsernameKey(rawName) || "admin";
-  const existing = db.prepare("SELECT user_key, role FROM users WHERE canonical_key = ? OR user_key = ?").get(canonical, userKey);
+  const existing = await dbGet(
+    "SELECT user_key, role FROM users WHERE canonical_key = ? OR user_key = ?",
+    [canonical, userKey]
+  );
   if (existing) {
     if (existing.role !== "admin") {
-      db.prepare("UPDATE users SET role = 'admin' WHERE user_key = ?").run(existing.user_key);
+      await dbRun("UPDATE users SET role = 'admin' WHERE user_key = ?", [existing.user_key]);
     }
     return;
   }
   const now = Date.now();
-  db.prepare(
-    "INSERT INTO users (user_key, username, canonical_key, role, password_hash, created_at) VALUES (?, ?, ?, 'admin', ?, ?)"
-  ).run(userKey, rawName, canonical, hashPassword(envPass), now);
-}
-
-seedEnvAdminIfConfigured();
-
-function hasAnyAdmin() {
-  const row = db.prepare("SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin'").get();
-  return Boolean(row && row.cnt > 0);
-}
-
-function recordAudit(action, detail, actor = "system") {
-  const id = `${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
-  db.prepare("INSERT INTO audit_log (id, action, detail, actor, ts) VALUES (?, ?, ?, ?, ?)").run(
-    id,
-    String(action),
-    String(detail),
-    String(actor || "guest"),
-    Date.now()
+  await dbRun(
+    "INSERT INTO users (user_key, username, canonical_key, role, password_hash, created_at) VALUES (?, ?, ?, 'admin', ?, ?)",
+    [userKey, rawName, canonical, hashPassword(envPass), now]
   );
-  // Keep latest 120 audit rows
-  db.exec(`
-    DELETE FROM audit_log
-    WHERE id NOT IN (SELECT id FROM audit_log ORDER BY ts DESC LIMIT 120)
-  `);
 }
 
-function getSiteState(key, fallback) {
-  const row = db.prepare("SELECT value_json FROM site_state WHERE key = ?").get(key);
+async function hasAnyAdmin() {
+  const row = await dbGet("SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin'");
+  return Boolean(row && Number(row.cnt) > 0);
+}
+
+async function recordAudit(action, detail, actor = "system") {
+  const id = `${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
+  await dbRun(
+    "INSERT INTO audit_log (id, action, detail, actor, ts) VALUES (?, ?, ?, ?, ?)",
+    [id, String(action), String(detail), String(actor || "guest"), Date.now()]
+  );
+  await dbRun(
+    "DELETE FROM audit_log WHERE id NOT IN (SELECT id FROM audit_log ORDER BY ts DESC LIMIT 120)"
+  );
+}
+
+async function getSiteState(key, fallback) {
+  const row = await dbGet("SELECT value_json FROM site_state WHERE key = ?", [key]);
   if (!row) return fallback;
   try {
     return JSON.parse(row.value_json);
@@ -172,25 +273,32 @@ function getSiteState(key, fallback) {
   }
 }
 
-function setSiteState(key, value) {
-  db.prepare(`
-    INSERT INTO site_state (key, value_json, updated_at)
-    VALUES (?, ?, ?)
-    ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
-  `).run(key, JSON.stringify(value), Date.now());
+async function setSiteState(key, value) {
+  await dbRun(
+    `INSERT INTO site_state (key, value_json, updated_at)
+     VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+    [key, JSON.stringify(value), Date.now()]
+  );
 }
 
-function getPublicState() {
+async function getPublicState() {
+  const [broadcast, focusCountry, customUpsc, adminExists] = await Promise.all([
+    getSiteState("broadcast", ""),
+    getSiteState("focus_country", ""),
+    getSiteState("custom_upsc", []),
+    hasAnyAdmin(),
+  ]);
   return {
-    broadcast: String(getSiteState("broadcast", "") || ""),
-    focusCountry: String(getSiteState("focus_country", "") || ""),
-    customUpscEvents: Array.isArray(getSiteState("custom_upsc", [])) ? getSiteState("custom_upsc", []) : [],
-    hasAdmin: hasAnyAdmin(),
+    broadcast: String(broadcast || ""),
+    focusCountry: String(focusCountry || ""),
+    customUpscEvents: Array.isArray(customUpsc) ? customUpsc : [],
+    hasAdmin: adminExists,
   };
 }
 
-function getUserProgress(userKey) {
-  const row = db.prepare("SELECT data_json FROM user_progress WHERE user_key = ?").get(userKey);
+async function getUserProgress(userKey) {
+  const row = await dbGet("SELECT data_json FROM user_progress WHERE user_key = ?", [userKey]);
   if (!row) return {};
   try {
     const parsed = JSON.parse(row.data_json);
@@ -200,21 +308,23 @@ function getUserProgress(userKey) {
   }
 }
 
-function saveUserProgress(userKey, payload) {
+async function saveUserProgress(userKey, payload) {
   const clean = {
     solvedByArea: payload && typeof payload.solvedByArea === "object" ? payload.solvedByArea : {},
-    revealedByArea: payload && typeof payload.revealedByArea === "object" ? payload.revealedByArea : {},
+    revealedByArea:
+      payload && typeof payload.revealedByArea === "object" ? payload.revealedByArea : {},
     missedNames: Array.isArray(payload?.missedNames)
       ? payload.missedNames.filter((x) => typeof x === "string").slice(0, 250)
       : [],
     theme: payload?.theme === "dark" ? "dark" : "light",
     font: typeof payload?.font === "string" ? payload.font : "sans",
   };
-  db.prepare(`
-    INSERT INTO user_progress (user_key, data_json, updated_at)
-    VALUES (?, ?, ?)
-    ON CONFLICT(user_key) DO UPDATE SET data_json = excluded.data_json, updated_at = excluded.updated_at
-  `).run(userKey, JSON.stringify(clean), Date.now());
+  await dbRun(
+    `INSERT INTO user_progress (user_key, data_json, updated_at)
+     VALUES (?, ?, ?)
+     ON CONFLICT(user_key) DO UPDATE SET data_json = excluded.data_json, updated_at = excluded.updated_at`,
+    [userKey, JSON.stringify(clean), Date.now()]
+  );
 }
 
 function parseCookies(req) {
@@ -261,31 +371,31 @@ function clearSessionCookie(req, res) {
   res.setHeader("Set-Cookie", parts.join("; "));
 }
 
-function createSession(userKey) {
+async function createSession(userKey) {
   const rawToken = crypto.randomBytes(32).toString("hex");
   const now = Date.now();
-  db.prepare("DELETE FROM sessions WHERE expires_at < ?").run(now);
-  db.prepare(
-    "INSERT INTO sessions (token_hash, user_key, expires_at, created_at) VALUES (?, ?, ?, ?)"
-  ).run(hashSessionToken(rawToken), userKey, now + SESSION_TTL_MS, now);
+  await dbRun("DELETE FROM sessions WHERE expires_at < ?", [now]);
+  await dbRun(
+    "INSERT INTO sessions (token_hash, user_key, expires_at, created_at) VALUES (?, ?, ?, ?)",
+    [hashSessionToken(rawToken), userKey, now + SESSION_TTL_MS, now]
+  );
   return rawToken;
 }
 
-function getAuthenticatedUser(req) {
+async function getAuthenticatedUser(req) {
   const cookies = parseCookies(req);
   const rawToken = cookies[SESSION_COOKIE];
   if (!rawToken) return null;
-  const row = db
-    .prepare(`
-      SELECT u.user_key, u.username, u.canonical_key, u.role, u.created_at, s.expires_at
-      FROM sessions s
-      JOIN users u ON u.user_key = s.user_key
-      WHERE s.token_hash = ?
-    `)
-    .get(hashSessionToken(rawToken));
+  const row = await dbGet(
+    `SELECT u.user_key, u.username, u.canonical_key, u.role, u.created_at, s.expires_at
+     FROM sessions s
+     JOIN users u ON u.user_key = s.user_key
+     WHERE s.token_hash = ?`,
+    [hashSessionToken(rawToken)]
+  );
   if (!row) return null;
-  if (row.expires_at < Date.now()) {
-    db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(hashSessionToken(rawToken));
+  if (Number(row.expires_at) < Date.now()) {
+    await dbRun("DELETE FROM sessions WHERE token_hash = ?", [hashSessionToken(rawToken)]);
     return null;
   }
   return {
@@ -293,7 +403,7 @@ function getAuthenticatedUser(req) {
     username: row.username,
     canonicalKey: row.canonical_key,
     role: row.role === "admin" ? "admin" : "user",
-    createdAt: row.created_at,
+    createdAt: Number(row.created_at),
   };
 }
 
@@ -366,7 +476,7 @@ function readJsonBody(req, limitBytes = 256 * 1024) {
   });
 }
 
-function checkUsernameCandidate(rawUsername) {
+async function checkUsernameCandidate(rawUsername) {
   const clean = normalizeUsernameDisplay(rawUsername);
   const canonical = getCanonicalUsernameKey(clean);
   if (!clean) {
@@ -390,9 +500,10 @@ function checkUsernameCandidate(rawUsername) {
       canonical,
     };
   }
-  const existing = db
-    .prepare("SELECT user_key, username FROM users WHERE canonical_key = ? OR user_key = ?")
-    .get(canonical, clean.toLowerCase());
+  const existing = await dbGet(
+    "SELECT user_key, username FROM users WHERE canonical_key = ? OR user_key = ?",
+    [canonical, clean.toLowerCase()]
+  );
   if (existing) {
     return {
       valid: true,
@@ -406,8 +517,8 @@ function checkUsernameCandidate(rawUsername) {
   return { valid: true, available: true, reason: "ok", clean, canonical };
 }
 
-function requireAdmin(req, res) {
-  const user = getAuthenticatedUser(req);
+async function requireAdmin(req, res) {
+  const user = await getAuthenticatedUser(req);
   if (!user) {
     sendJson(res, 401, { error: "Sign in required." });
     return null;
@@ -419,25 +530,36 @@ function requireAdmin(req, res) {
   return user;
 }
 
-function buildAdminDashboardPayload() {
-  const userRows = db
-    .prepare("SELECT user_key, username, canonical_key, role, created_at FROM users ORDER BY created_at ASC")
-    .all();
+async function buildAdminDashboardPayload() {
+  const [userRows, progressRows, auditLog, publicState] = await Promise.all([
+    dbAll("SELECT user_key, username, canonical_key, role, created_at FROM users ORDER BY created_at ASC"),
+    dbAll("SELECT user_key, data_json FROM user_progress"),
+    dbAll("SELECT id, action, detail, actor, ts FROM audit_log ORDER BY ts DESC LIMIT 60"),
+    getPublicState(),
+  ]);
+
+  const progressMap = new Map();
+  for (const row of progressRows) {
+    try {
+      progressMap.set(row.user_key, JSON.parse(row.data_json) || {});
+    } catch (_) {
+      progressMap.set(row.user_key, {});
+    }
+  }
+
   const accounts = userRows.map((u) => ({
     userKey: u.user_key,
     username: u.username,
     canonicalKey: u.canonical_key,
     role: u.role === "admin" ? "admin" : "user",
-    createdAt: u.created_at,
-    progress: getUserProgress(u.user_key),
+    createdAt: Number(u.created_at),
+    progress: progressMap.get(u.user_key) || {},
   }));
-  const auditLog = db
-    .prepare("SELECT id, action, detail, actor, ts FROM audit_log ORDER BY ts DESC LIMIT 60")
-    .all();
+
   return {
     accounts,
-    auditLog,
-    ...getPublicState(),
+    auditLog: auditLog.map((a) => ({ ...a, ts: Number(a.ts) })),
+    ...publicState,
   };
 }
 
@@ -476,43 +598,43 @@ async function handleApi(req, res, parsedUrl) {
   const method = req.method || "GET";
 
   if (pathname === "/api/health" && method === "GET") {
-    sendJson(res, 200, { ok: true, hasAdmin: hasAnyAdmin() });
+    sendJson(res, 200, { ok: true, hasAdmin: await hasAnyAdmin(), storage: USE_TURSO ? "turso" : "sqlite" });
     return;
   }
 
   if (pathname === "/api/public-state" && method === "GET") {
-    sendJson(res, 200, getPublicState());
+    sendJson(res, 200, await getPublicState());
     return;
   }
 
   if (pathname === "/api/username-check" && method === "GET") {
-    const check = checkUsernameCandidate(searchParams.get("u") || "");
+    const check = await checkUsernameCandidate(searchParams.get("u") || "");
     sendJson(res, 200, check);
     return;
   }
 
   if (pathname === "/api/me" && method === "GET") {
-    const user = getAuthenticatedUser(req);
+    const [user, adminExists] = await Promise.all([getAuthenticatedUser(req), hasAnyAdmin()]);
     if (!user) {
-      sendJson(res, 200, { user: null, progress: null, hasAdmin: hasAnyAdmin() });
+      sendJson(res, 200, { user: null, progress: null, hasAdmin: adminExists });
       return;
     }
     sendJson(res, 200, {
       user,
-      progress: getUserProgress(user.userKey),
-      hasAdmin: hasAnyAdmin(),
+      progress: await getUserProgress(user.userKey),
+      hasAdmin: adminExists,
     });
     return;
   }
 
   if (pathname === "/api/me/progress" && method === "PUT") {
-    const user = getAuthenticatedUser(req);
+    const user = await getAuthenticatedUser(req);
     if (!user) {
       sendJson(res, 401, { error: "Not signed in." });
       return;
     }
     const body = await readJsonBody(req);
-    saveUserProgress(user.userKey, body);
+    await saveUserProgress(user.userKey, body);
     sendJson(res, 200, { ok: true });
     return;
   }
@@ -527,9 +649,9 @@ async function handleApi(req, res, parsedUrl) {
     if (pathname === "/api/auth/signout") {
       const cookies = parseCookies(req);
       if (cookies[SESSION_COOKIE]) {
-        db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(
-          hashSessionToken(cookies[SESSION_COOKIE])
-        );
+        await dbRun("DELETE FROM sessions WHERE token_hash = ?", [
+          hashSessionToken(cookies[SESSION_COOKIE]),
+        ]);
       }
       clearSessionCookie(req, res);
       sendJson(res, 200, { ok: true });
@@ -537,7 +659,7 @@ async function handleApi(req, res, parsedUrl) {
     }
 
     if (pathname === "/api/auth/bootstrap-admin") {
-      if (hasAnyAdmin()) {
+      if (await hasAnyAdmin()) {
         sendJson(res, 403, { error: "Admin account already exists. Use Sign in." });
         return;
       }
@@ -552,32 +674,34 @@ async function handleApi(req, res, parsedUrl) {
         sendJson(res, 400, { error: "Admin password must be at least 6 characters." });
         return;
       }
-      const existing = db
-        .prepare("SELECT user_key FROM users WHERE canonical_key = ? OR user_key = ?")
-        .get(canonical, clean.toLowerCase());
+      const existing = await dbGet(
+        "SELECT user_key FROM users WHERE canonical_key = ? OR user_key = ?",
+        [canonical, clean.toLowerCase()]
+      );
       if (existing) {
         sendJson(res, 409, { error: "Username is already registered." });
         return;
       }
       const userKey = clean.toLowerCase();
       const now = Date.now();
-      db.prepare(
-        "INSERT INTO users (user_key, username, canonical_key, role, password_hash, created_at) VALUES (?, ?, ?, 'admin', ?, ?)"
-      ).run(userKey, clean, canonical, hashPassword(password), now);
-      saveUserProgress(userKey, body.progress || {});
-      const token = createSession(userKey);
+      await dbRun(
+        "INSERT INTO users (user_key, username, canonical_key, role, password_hash, created_at) VALUES (?, ?, ?, 'admin', ?, ?)",
+        [userKey, clean, canonical, hashPassword(password), now]
+      );
+      await saveUserProgress(userKey, body.progress || {});
+      const token = await createSession(userKey);
       setSessionCookie(req, res, token);
-      recordAudit("ADMIN_CLAIMED", `Claimed initial owner Admin ID @${clean}`, clean);
+      await recordAudit("ADMIN_CLAIMED", `Claimed initial owner Admin ID @${clean}`, clean);
       sendJson(res, 201, {
         user: { userKey, username: clean, canonicalKey: canonical, role: "admin", createdAt: now },
-        progress: getUserProgress(userKey),
+        progress: await getUserProgress(userKey),
         hasAdmin: true,
       });
       return;
     }
 
     if (pathname === "/api/auth/signup") {
-      const check = checkUsernameCandidate(body.username);
+      const check = await checkUsernameCandidate(body.username);
       const password = String(body.password || "");
       if (!check.valid) {
         sendJson(res, 400, { error: "Username must include at least 2 letters or numbers." });
@@ -585,11 +709,11 @@ async function handleApi(req, res, parsedUrl) {
       }
       if (!check.available) {
         if (check.reason === "reserved") {
-          recordAudit("DUPLICATE_BLOCKED", `Blocked reserved signup "${check.clean}"`, "guest");
+          await recordAudit("DUPLICATE_BLOCKED", `Blocked reserved signup "${check.clean}"`, "guest");
           sendJson(res, 409, { error: "That username is reserved for Admin. Sign in instead." });
           return;
         }
-        recordAudit(
+        await recordAudit(
           "DUPLICATE_BLOCKED",
           `Blocked duplicate signup "${check.clean}" (matches @${check.matchedUsername})`,
           "guest"
@@ -606,17 +730,18 @@ async function handleApi(req, res, parsedUrl) {
       const userKey = check.clean.toLowerCase();
       const now = Date.now();
       try {
-        db.prepare(
-          "INSERT INTO users (user_key, username, canonical_key, role, password_hash, created_at) VALUES (?, ?, ?, 'user', ?, ?)"
-        ).run(userKey, check.clean, check.canonical, hashPassword(password), now);
+        await dbRun(
+          "INSERT INTO users (user_key, username, canonical_key, role, password_hash, created_at) VALUES (?, ?, ?, 'user', ?, ?)",
+          [userKey, check.clean, check.canonical, hashPassword(password), now]
+        );
       } catch (_) {
         sendJson(res, 409, { error: "Username already exists." });
         return;
       }
-      saveUserProgress(userKey, body.progress || {});
-      const token = createSession(userKey);
+      await saveUserProgress(userKey, body.progress || {});
+      const token = await createSession(userKey);
       setSessionCookie(req, res, token);
-      recordAudit("USER_CREATED", `Signed up @${check.clean}`, "guest");
+      await recordAudit("USER_CREATED", `Signed up @${check.clean}`, "guest");
       sendJson(res, 201, {
         user: {
           userKey,
@@ -625,7 +750,7 @@ async function handleApi(req, res, parsedUrl) {
           role: "user",
           createdAt: now,
         },
-        progress: getUserProgress(userKey),
+        progress: await getUserProgress(userKey),
       });
       return;
     }
@@ -634,17 +759,18 @@ async function handleApi(req, res, parsedUrl) {
       const clean = normalizeUsernameDisplay(body.username);
       const canonical = getCanonicalUsernameKey(clean);
       const password = String(body.password || "");
-      const row = db
-        .prepare("SELECT user_key, username, canonical_key, role, password_hash, created_at FROM users WHERE canonical_key = ? OR user_key = ?")
-        .get(canonical, clean.toLowerCase());
+      const row = await dbGet(
+        "SELECT user_key, username, canonical_key, role, password_hash, created_at FROM users WHERE canonical_key = ? OR user_key = ?",
+        [canonical, clean.toLowerCase()]
+      );
       if (!row || !verifyPassword(password, row.password_hash)) {
         sendJson(res, 401, { error: "Invalid username or password." });
         return;
       }
-      const token = createSession(row.user_key);
+      const token = await createSession(row.user_key);
       setSessionCookie(req, res, token);
       if (row.role === "admin") {
-        recordAudit("ADMIN_LOGIN", `@${row.username} opened Command Deck`, row.username);
+        await recordAudit("ADMIN_LOGIN", `@${row.username} opened Command Deck`, row.username);
       }
       sendJson(res, 200, {
         user: {
@@ -652,9 +778,9 @@ async function handleApi(req, res, parsedUrl) {
           username: row.username,
           canonicalKey: row.canonical_key,
           role: row.role === "admin" ? "admin" : "user",
-          createdAt: row.created_at,
+          createdAt: Number(row.created_at),
         },
-        progress: getUserProgress(row.user_key),
+        progress: await getUserProgress(row.user_key),
       });
       return;
     }
@@ -662,17 +788,17 @@ async function handleApi(req, res, parsedUrl) {
 
   // Admin endpoints
   if (pathname.startsWith("/api/admin/")) {
-    const admin = requireAdmin(req, res);
+    const admin = await requireAdmin(req, res);
     if (!admin) return;
 
     if (pathname === "/api/admin/dashboard" && method === "GET") {
-      sendJson(res, 200, buildAdminDashboardPayload());
+      sendJson(res, 200, await buildAdminDashboardPayload());
       return;
     }
 
     if (pathname === "/api/admin/users" && method === "POST") {
       const body = await readJsonBody(req);
-      const check = checkUsernameCandidate(body.username);
+      const check = await checkUsernameCandidate(body.username);
       const password = String(body.password || "");
       const role = body.role === "admin" ? "admin" : "user";
 
@@ -681,7 +807,7 @@ async function handleApi(req, res, parsedUrl) {
         return;
       }
       if (!check.available) {
-        recordAudit(
+        await recordAudit(
           "DUPLICATE_BLOCKED",
           `Admin create rejected duplicate "${check.clean}"`,
           admin.username
@@ -697,34 +823,35 @@ async function handleApi(req, res, parsedUrl) {
       }
       const userKey = check.clean.toLowerCase();
       const now = Date.now();
-      db.prepare(
-        "INSERT INTO users (user_key, username, canonical_key, role, password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)"
-      ).run(userKey, check.clean, check.canonical, role, hashPassword(password), now);
-      saveUserProgress(userKey, {});
-      recordAudit("USER_CREATED", `Provisioned @${check.clean} (${role})`, admin.username);
-      sendJson(res, 201, buildAdminDashboardPayload());
+      await dbRun(
+        "INSERT INTO users (user_key, username, canonical_key, role, password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        [userKey, check.clean, check.canonical, role, hashPassword(password), now]
+      );
+      await saveUserProgress(userKey, {});
+      await recordAudit("USER_CREATED", `Provisioned @${check.clean} (${role})`, admin.username);
+      sendJson(res, 201, await buildAdminDashboardPayload());
       return;
     }
 
     const roleMatch = pathname.match(/^\/api\/admin\/users\/([^/]+)\/role$/);
     if (roleMatch && method === "PATCH") {
       const targetKey = decodeURIComponent(roleMatch[1]);
-      const target = db.prepare("SELECT user_key, username, role FROM users WHERE user_key = ?").get(targetKey);
+      const target = await dbGet("SELECT user_key, username, role FROM users WHERE user_key = ?", [targetKey]);
       if (!target) {
         sendJson(res, 404, { error: "User not found." });
         return;
       }
       const nextRole = target.role === "admin" ? "user" : "admin";
       if (nextRole === "user") {
-        const adminCnt = db.prepare("SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin'").get().cnt;
-        if (adminCnt <= 1 || targetKey === admin.userKey) {
+        const cntRow = await dbGet("SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin'");
+        if (Number(cntRow?.cnt || 0) <= 1 || targetKey === admin.userKey) {
           sendJson(res, 400, { error: "Cannot demote the last active Admin." });
           return;
         }
       }
-      db.prepare("UPDATE users SET role = ? WHERE user_key = ?").run(nextRole, targetKey);
-      recordAudit("ROLE_UPDATED", `@${target.username} → ${nextRole}`, admin.username);
-      sendJson(res, 200, buildAdminDashboardPayload());
+      await dbRun("UPDATE users SET role = ? WHERE user_key = ?", [nextRole, targetKey]);
+      await recordAudit("ROLE_UPDATED", `@${target.username} → ${nextRole}`, admin.username);
+      sendJson(res, 200, await buildAdminDashboardPayload());
       return;
     }
 
@@ -737,31 +864,31 @@ async function handleApi(req, res, parsedUrl) {
         sendJson(res, 400, { error: "Password must be at least 4 characters." });
         return;
       }
-      const target = db.prepare("SELECT user_key, username FROM users WHERE user_key = ?").get(targetKey);
+      const target = await dbGet("SELECT user_key, username FROM users WHERE user_key = ?", [targetKey]);
       if (!target) {
         sendJson(res, 404, { error: "User not found." });
         return;
       }
-      db.prepare("UPDATE users SET password_hash = ? WHERE user_key = ?").run(
+      await dbRun("UPDATE users SET password_hash = ? WHERE user_key = ?", [
         hashPassword(nextPass),
-        targetKey
-      );
-      recordAudit("PASSWORD_RESET", `Reset password for @${target.username}`, admin.username);
-      sendJson(res, 200, buildAdminDashboardPayload());
+        targetKey,
+      ]);
+      await recordAudit("PASSWORD_RESET", `Reset password for @${target.username}`, admin.username);
+      sendJson(res, 200, await buildAdminDashboardPayload());
       return;
     }
 
     const progMatch = pathname.match(/^\/api\/admin\/users\/([^/]+)\/progress$/);
     if (progMatch && method === "DELETE") {
       const targetKey = decodeURIComponent(progMatch[1]);
-      const target = db.prepare("SELECT user_key, username FROM users WHERE user_key = ?").get(targetKey);
+      const target = await dbGet("SELECT user_key, username FROM users WHERE user_key = ?", [targetKey]);
       if (!target) {
         sendJson(res, 404, { error: "User not found." });
         return;
       }
-      db.prepare("DELETE FROM user_progress WHERE user_key = ?").run(targetKey);
-      recordAudit("PROGRESS_RESET", `Cleared saved progress for @${target.username}`, admin.username);
-      sendJson(res, 200, buildAdminDashboardPayload());
+      await dbRun("DELETE FROM user_progress WHERE user_key = ?", [targetKey]);
+      await recordAudit("PROGRESS_RESET", `Cleared saved progress for @${target.username}`, admin.username);
+      sendJson(res, 200, await buildAdminDashboardPayload());
       return;
     }
 
@@ -772,40 +899,42 @@ async function handleApi(req, res, parsedUrl) {
         sendJson(res, 400, { error: "Cannot delete your own active Admin account." });
         return;
       }
-      const target = db.prepare("SELECT user_key, username, role FROM users WHERE user_key = ?").get(targetKey);
+      const target = await dbGet("SELECT user_key, username, role FROM users WHERE user_key = ?", [targetKey]);
       if (!target) {
         sendJson(res, 404, { error: "User not found." });
         return;
       }
       if (target.role === "admin") {
-        const adminCnt = db.prepare("SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin'").get().cnt;
-        if (adminCnt <= 1) {
+        const cntRow = await dbGet("SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin'");
+        if (Number(cntRow?.cnt || 0) <= 1) {
           sendJson(res, 400, { error: "Cannot delete the last Admin account." });
           return;
         }
       }
-      db.prepare("DELETE FROM users WHERE user_key = ?").run(targetKey);
-      recordAudit("ACCOUNT_DELETED", `Removed account @${target.username}`, admin.username);
-      sendJson(res, 200, buildAdminDashboardPayload());
+      await dbRun("DELETE FROM sessions WHERE user_key = ?", [targetKey]);
+      await dbRun("DELETE FROM user_progress WHERE user_key = ?", [targetKey]);
+      await dbRun("DELETE FROM users WHERE user_key = ?", [targetKey]);
+      await recordAudit("ACCOUNT_DELETED", `Removed account @${target.username}`, admin.username);
+      sendJson(res, 200, await buildAdminDashboardPayload());
       return;
     }
 
     if (pathname === "/api/admin/studio/broadcast" && method === "POST") {
       const body = await readJsonBody(req);
       const text = String(body.text || "").trim().slice(0, 140);
-      setSiteState("broadcast", text);
-      if (text) recordAudit("BROADCAST_PUBLISHED", text, admin.username);
-      else recordAudit("BROADCAST_CLEARED", "Cleared global banner notice", admin.username);
-      sendJson(res, 200, buildAdminDashboardPayload());
+      await setSiteState("broadcast", text);
+      if (text) await recordAudit("BROADCAST_PUBLISHED", text, admin.username);
+      else await recordAudit("BROADCAST_CLEARED", "Cleared global banner notice", admin.username);
+      sendJson(res, 200, await buildAdminDashboardPayload());
       return;
     }
 
     if (pathname === "/api/admin/studio/focus" && method === "POST") {
       const body = await readJsonBody(req);
       const country = String(body.country || "").trim().slice(0, 80);
-      setSiteState("focus_country", country);
-      if (country) recordAudit("FOCUS_PINNED", `Pinned ${country}`, admin.username);
-      sendJson(res, 200, buildAdminDashboardPayload());
+      await setSiteState("focus_country", country);
+      if (country) await recordAudit("FOCUS_PINNED", `Pinned ${country}`, admin.username);
+      sendJson(res, 200, await buildAdminDashboardPayload());
       return;
     }
 
@@ -817,15 +946,19 @@ async function handleApi(req, res, parsedUrl) {
       const ruler = String(body.ruler || "").trim().slice(0, 120);
       const leaders = String(body.leaders || "—").trim().slice(0, 140);
       const point = String(body.point || "").trim().slice(0, 260);
-      const era = ["advent", "company", "crown", "gandhian"].includes(body.era) ? body.era : "gandhian";
-      const coords = Array.isArray(body.coords) && body.coords.length === 2
-        ? [Number(body.coords[0]) || 77.21, Number(body.coords[1]) || 28.61]
-        : [77.21, 28.61];
+      const era = ["advent", "company", "crown", "gandhian"].includes(body.era)
+        ? body.era
+        : "gandhian";
+      const coords =
+        Array.isArray(body.coords) && body.coords.length === 2
+          ? [Number(body.coords[0]) || 77.21, Number(body.coords[1]) || 28.61]
+          : [77.21, 28.61];
       if (!Number.isFinite(yearNum) || !title || !place || !ruler || !point) {
         sendJson(res, 400, { error: "Fill all required UPSC fields." });
         return;
       }
-      const list = Array.isArray(getSiteState("custom_upsc", [])) ? getSiteState("custom_upsc", []) : [];
+      const existing = await getSiteState("custom_upsc", []);
+      const list = Array.isArray(existing) ? existing : [];
       list.push({
         id: `custom-${yearNum}-${crypto.randomBytes(3).toString("hex")}`,
         year: yearNum,
@@ -839,20 +972,26 @@ async function handleApi(req, res, parsedUrl) {
         leaders,
         points: [point],
       });
-      setSiteState("custom_upsc", list);
-      recordAudit("CUSTOM_UPSC_ADDED", `${yearNum} — ${title}`, admin.username);
-      sendJson(res, 201, buildAdminDashboardPayload());
+      await setSiteState("custom_upsc", list);
+      await recordAudit("CUSTOM_UPSC_ADDED", `${yearNum} — ${title}`, admin.username);
+      sendJson(res, 201, await buildAdminDashboardPayload());
       return;
     }
 
     const upscDelMatch = pathname.match(/^\/api\/admin\/studio\/upsc\/([^/]+)$/);
     if (upscDelMatch && method === "DELETE") {
       const targetId = decodeURIComponent(upscDelMatch[1]);
-      const list = Array.isArray(getSiteState("custom_upsc", [])) ? getSiteState("custom_upsc", []) : [];
+      const existing = await getSiteState("custom_upsc", []);
+      const list = Array.isArray(existing) ? existing : [];
       const removed = list.find((e) => e.id === targetId);
-      setSiteState("custom_upsc", list.filter((e) => e.id !== targetId));
-      if (removed) recordAudit("CUSTOM_UPSC_REMOVED", `${removed.yearLabel} ${removed.title}`, admin.username);
-      sendJson(res, 200, buildAdminDashboardPayload());
+      await setSiteState(
+        "custom_upsc",
+        list.filter((e) => e.id !== targetId)
+      );
+      if (removed) {
+        await recordAudit("CUSTOM_UPSC_REMOVED", `${removed.yearLabel} ${removed.title}`, admin.username);
+      }
+      sendJson(res, 200, await buildAdminDashboardPayload());
       return;
     }
 
@@ -864,30 +1003,30 @@ async function handleApi(req, res, parsedUrl) {
         sendJson(res, 400, { error: "New password must be at least 4 characters." });
         return;
       }
-      const rec = db.prepare("SELECT password_hash FROM users WHERE user_key = ?").get(admin.userKey);
+      const rec = await dbGet("SELECT password_hash FROM users WHERE user_key = ?", [admin.userKey]);
       if (!rec || !verifyPassword(currentPassword, rec.password_hash)) {
         sendJson(res, 401, { error: "Current password is incorrect." });
         return;
       }
-      db.prepare("UPDATE users SET password_hash = ? WHERE user_key = ?").run(
+      await dbRun("UPDATE users SET password_hash = ? WHERE user_key = ?", [
         hashPassword(newPassword),
-        admin.userKey
-      );
-      recordAudit("ADMIN_PASS_CHANGED", `Updated passcode for @${admin.username}`, admin.username);
-      sendJson(res, 200, buildAdminDashboardPayload());
+        admin.userKey,
+      ]);
+      await recordAudit("ADMIN_PASS_CHANGED", `Updated passcode for @${admin.username}`, admin.username);
+      sendJson(res, 200, await buildAdminDashboardPayload());
       return;
     }
 
     if (pathname === "/api/admin/audit" && method === "DELETE") {
-      db.exec("DELETE FROM audit_log;");
-      sendJson(res, 200, buildAdminDashboardPayload());
+      await dbRun("DELETE FROM audit_log");
+      sendJson(res, 200, await buildAdminDashboardPayload());
       return;
     }
 
     if (pathname === "/api/admin/export" && method === "GET") {
       const snapshot = {
         exportedAt: new Date().toISOString(),
-        ...buildAdminDashboardPayload(),
+        ...(await buildAdminDashboardPayload()),
       };
       sendJson(res, 200, snapshot);
       return;
@@ -916,7 +1055,17 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, HOST, () => {
-  console.log(`Orbis server listening on http://${HOST}:${PORT}`);
-  console.log(`SQLite DB: ${DB_PATH} | Admin configured: ${hasAnyAdmin()}`);
-});
+initDatabase()
+  .then(async () => {
+    const adminReady = await hasAnyAdmin();
+    server.listen(PORT, HOST, () => {
+      console.log(`Orbis server listening on http://${HOST}:${PORT}`);
+      console.log(
+        `Storage: ${USE_TURSO ? "Turso Cloud SQLite" : DB_PATH} | Admin configured: ${adminReady}`
+      );
+    });
+  })
+  .catch((err) => {
+    console.error("Database initialization failed:", err);
+    process.exit(1);
+  });

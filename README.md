@@ -23,9 +23,19 @@ Open `http://127.0.0.1:8765`.
 
 ## Deploy Options
 
-### 1. Render (Blueprint included)
+### 1. Render Free ($0 Forever Persistent Data via Turso)
+1. Create a free account at **turso.tech**, create a database (`orbis`), and copy its `TURSO_DATABASE_URL` (`libsql://...`) and `TURSO_AUTH_TOKEN`.
+2. Push this repo to GitHub, open **dashboard.render.com**, click **New + → Web Service**, select this repo, choose **Docker**, and select the **Free** plan.
+3. Add Environment Variables:
+   - `TURSO_DATABASE_URL` = your Turso URL
+   - `TURSO_AUTH_TOKEN` = your Turso token
+   - `ADMIN_USERNAME` = `admin`
+   - `ADMIN_PASSWORD` = your strong private Admin password
+4. Click **Deploy Web Service**.
+
+### 2. Render Blueprint (Paid Starter Plan w/ Local Persistent Disk)
 1. Push this folder to a GitHub/GitLab repository.
-2. Create a new **Blueprint** or **Web Service** in Render using [`render.yaml`](render.yaml) (uses [`Dockerfile`](Dockerfile) with persistent disk at `/app/data`).
+2. Create a new **Blueprint** in Render using [`render.yaml`](render.yaml) (uses [`Dockerfile`](Dockerfile) with persistent disk at `/app/data`).
 3. Set `ADMIN_PASSWORD` in Render's Environment Variables before launching.
 
 ### 2. Railway / Fly.io / Any Docker Host
