@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Orbis — World Map &amp; Atlas</title>
   <link rel="icon" type="image/svg+xml" href="assets/logo.svg?v=202">
-  <link rel="stylesheet" href="styles.css?v=215">
+  <link rel="stylesheet" href="styles.css?v=218">
 </head>
 <body>
   <div class="app-shell">
@@ -32,6 +32,7 @@
         <button type="button" class="area-btn" data-area="Locate">Locate</button>
         <button type="button" class="area-btn" data-area="UPSC">UPSC</button>
         <button type="button" class="area-btn" data-area="Atlas">Atlas</button>
+        <button type="button" class="area-btn" data-area="States">States</button>
       </nav>
 
       <div class="top-actions">
@@ -83,6 +84,7 @@
     <main class="map-stage">
       <div id="map-container" class="map-container">
         <svg id="world-map" role="img" aria-label="Interactive world map"></svg>
+        <canvas id="states-canvas" class="states-canvas" aria-hidden="true" hidden></canvas>
         <div id="map-tooltip" class="map-tooltip" hidden></div>
       </div>
 
@@ -195,6 +197,40 @@
         <div class="atlas-card-actions">
           <button type="button" id="atlas-card-zoom" class="secondary-btn atlas-card-btn">Focus on Globe</button>
           <button type="button" id="atlas-card-clear" class="secondary-btn atlas-card-btn">Clear</button>
+        </div>
+      </aside>
+
+      <aside id="state-info-card" class="atlas-info-card state-info-card" aria-label="Selected state or country divisions" hidden>
+        <div class="atlas-card-head">
+          <div class="atlas-card-badges">
+            <span id="state-card-type" class="upsc-year-pill">State</span>
+            <span id="state-card-code" class="upsc-era-badge">Code</span>
+          </div>
+          <button type="button" id="state-card-close" class="icon-btn icon-btn-text modal-close" aria-label="Close state details">×</button>
+        </div>
+
+        <h2 id="state-card-name" class="atlas-card-name">State Name</h2>
+        <div id="state-card-country" class="atlas-card-official">Country · Continent</div>
+
+        <div class="atlas-stats-grid">
+          <div class="atlas-stat-cell">
+            <span class="atlas-field-label">Country Divisions</span>
+            <strong id="state-card-count" class="atlas-stat-val">—</strong>
+          </div>
+          <div class="atlas-stat-cell">
+            <span class="atlas-field-label">Approx. Area</span>
+            <strong id="state-card-area" class="atlas-stat-val">—</strong>
+          </div>
+        </div>
+
+        <div class="state-siblings-wrap">
+          <div class="atlas-field-label" id="state-siblings-heading">All States / Divisions</div>
+          <div id="state-siblings-list" class="state-siblings-list"></div>
+        </div>
+
+        <div class="atlas-card-actions">
+          <button type="button" id="state-card-zoom" class="secondary-btn atlas-card-btn">Focus on Globe</button>
+          <button type="button" id="state-card-world" class="secondary-btn atlas-card-btn">All Countries</button>
         </div>
       </aside>
 
@@ -325,6 +361,31 @@
               <div id="atlas-selected-pill" class="atlas-selected-pill">Click any country</div>
             </div>
             <div id="atlas-suggestions" class="atlas-suggestions" hidden></div>
+          </div>
+
+          <div id="states-panel" class="atlas-panel" hidden>
+            <div class="atlas-top-row">
+              <div class="states-controls-left">
+                <select id="states-country-select" class="admin-select states-country-select" aria-label="Select country to view states">
+                  <option value="ALL">All Countries (195)</option>
+                </select>
+                <button type="button" id="states-all-btn" class="locate-chip active">All Countries</button>
+              </div>
+              <button type="button" id="states-labels-toggle" class="locate-chip active" aria-pressed="true" title="Show state &amp; province names">State Names</button>
+            </div>
+            <div class="atlas-row">
+              <input
+                type="text"
+                id="states-search"
+                class="country-input"
+                placeholder="Search any state, province, UT, or country (e.g. Rajasthan, Texas, Bavaria)..."
+                autocomplete="off"
+                spellcheck="false"
+                aria-label="Search state or country"
+              >
+              <div id="states-selected-pill" class="atlas-selected-pill">Click any state or country</div>
+            </div>
+            <div id="states-suggestions" class="atlas-suggestions" hidden></div>
           </div>
 
           <div id="feedback" class="feedback" role="status" aria-live="polite"></div>
@@ -632,7 +693,7 @@
   </div>
 
   <script src="assets/d3.min.js"></script>
-  <script src="upsc-history.js?v=215"></script>
-  <script src="app.js?v=215"></script>
+  <script src="upsc-history.js?v=218"></script>
+  <script src="app.js?v=218"></script>
 </body>
 </html>

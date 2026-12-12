@@ -39,6 +39,7 @@ const PUBLIC_FILES = new Set([
   "/assets/d3.min.js",
   "/assets/countries.geojson",
   "/assets/country-facts.json",
+  "/assets/states.geojson",
   "/assets/logo.svg",
 ]);
 

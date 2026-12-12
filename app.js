@@ -149,6 +149,26 @@
   const atlasCardBorders = document.getElementById("atlas-card-borders");
   const atlasCardZoom = document.getElementById("atlas-card-zoom");
   const atlasCardClear = document.getElementById("atlas-card-clear");
+  const statesCanvas = document.getElementById("states-canvas");
+  const statesPanel = document.getElementById("states-panel");
+  const statesCountrySelect = document.getElementById("states-country-select");
+  const statesAllBtn = document.getElementById("states-all-btn");
+  const statesLabelsToggleBtn = document.getElementById("states-labels-toggle");
+  const statesSearchInput = document.getElementById("states-search");
+  const statesSelectedPill = document.getElementById("states-selected-pill");
+  const statesSuggestionsEl = document.getElementById("states-suggestions");
+  const stateInfoCard = document.getElementById("state-info-card");
+  const stateCardClose = document.getElementById("state-card-close");
+  const stateCardType = document.getElementById("state-card-type");
+  const stateCardCode = document.getElementById("state-card-code");
+  const stateCardName = document.getElementById("state-card-name");
+  const stateCardCountry = document.getElementById("state-card-country");
+  const stateCardCount = document.getElementById("state-card-count");
+  const stateCardArea = document.getElementById("state-card-area");
+  const stateSiblingsHeading = document.getElementById("state-siblings-heading");
+  const stateSiblingsList = document.getElementById("state-siblings-list");
+  const stateCardZoom = document.getElementById("state-card-zoom");
+  const stateCardWorld = document.getElementById("state-card-world");
   const resetBtn = document.getElementById("reset-btn");
   const accountBtn = document.getElementById("account-btn");
   const accountModal = document.getElementById("account-modal");
@@ -254,6 +274,13 @@
   let atlasSelectedId = null;
   let atlasSelectedLandmarkId = null;
   let visibleLandmarkIds = new Set();
+  let statesFeatures = [];
+  let statesByCountry = new Map();
+  let statesLoaded = false;
+  let statesLoadingPromise = null;
+  let statesCountryFilter = "ALL";
+  let statesSelectedId = null;
+  let statesShowLabels = true;
   let targetCountryId = null;
   let hintStep = 0;
   let solvedByArea = {};
@@ -435,8 +462,12 @@
     return currentArea === "Atlas";
   }
 
+  function isStatesMode() {
+    return currentArea === "States";
+  }
+
   function isGlobeView() {
-    return isGlobeMode() || isAtlasMode();
+    return isGlobeMode() || isAtlasMode() || isStatesMode();
   }
 
   function getProgressKey(area = currentArea) {
@@ -449,6 +480,9 @@
     }
     if (area === "Atlas") {
       return atlasRegion === "World";
+    }
+    if (area === "States") {
+      return statesCountryFilter === "ALL";
     }
     return area === "World" || area === "Globe";
   }
@@ -651,6 +685,9 @@
     if (isAtlasMode()) {
       updateAtlasGlobeLabels();
     }
+    if (isStatesMode()) {
+      renderStatesCanvas();
+    }
   }
 
   function updateSpinButton() {
@@ -828,6 +865,22 @@
           globeRotation = [-lon, -lat, 0];
           globeScaleMult = sc;
           renderGlobeFrame();
+        }
+      }
+      return;
+    }
+
+    if (area === "States") {
+      if (statesCountryFilter === "ALL") {
+        stopGlobeTween();
+        globeScaleMult = 1;
+        globeRotation = [globeRotation[0], -18, 0];
+        setGlobeSpinning(true);
+        renderGlobeFrame();
+      } else {
+        const cObj = countries.find((c) => c.name === statesCountryFilter);
+        if (cObj) {
+          zoomToTarget(cObj, 16);
         }
       }
       return;
@@ -1799,6 +1852,396 @@
     atlasSuggestionsEl.hidden = false;
   }
 
+  const STATES_PALETTE_LIGHT = [
+    "#fde68a",
+    "#a7f3d0",
+    "#bfdbfe",
+    "#fecdd3",
+    "#ddd6fe",
+    "#fed7aa",
+    "#99f6e4",
+    "#e9d5ff",
+  ];
+  const STATES_PALETTE_DARK = [
+    "#a16207",
+    "#047857",
+    "#1d4ed8",
+    "#be123c",
+    "#6d28d9",
+    "#c2410c",
+    "#0f766e",
+    "#4338ca",
+  ];
+
+  function populateStatesCountrySelect() {
+    if (!statesCountrySelect || !statesLoaded) return;
+    const prev = statesCountryFilter || "ALL";
+    statesCountrySelect.innerHTML = "";
+    const allOpt = document.createElement("option");
+    allOpt.value = "ALL";
+    allOpt.textContent = `All Countries (${statesByCountry.size} · ${statesFeatures.length} divisions)`;
+    statesCountrySelect.appendChild(allOpt);
+
+    const names = [...statesByCountry.keys()].sort((a, b) => a.localeCompare(b));
+    for (const cname of names) {
+      const list = statesByCountry.get(cname) || [];
+      const opt = document.createElement("option");
+      opt.value = cname;
+      const disp = (list[0] && list[0].properties.cd) || cname;
+      opt.textContent = `${disp} (${list.length})`;
+      statesCountrySelect.appendChild(opt);
+    }
+    statesCountrySelect.value = prev;
+  }
+
+  async function ensureStatesLoaded() {
+    if (statesLoaded) return;
+    if (statesLoadingPromise) return statesLoadingPromise;
+    statesLoadingPromise = (async () => {
+      try {
+        const geo = await d3.json("assets/states.geojson?v=218");
+        statesFeatures = Array.isArray(geo?.features) ? geo.features : [];
+        statesByCountry = new Map();
+        for (const f of statesFeatures) {
+          const c = f.properties?.c;
+          if (!c) continue;
+          if (!statesByCountry.has(c)) statesByCountry.set(c, []);
+          statesByCountry.get(c).push(f);
+        }
+        for (const list of statesByCountry.values()) {
+          list.sort((a, b) => a.properties.n.localeCompare(b.properties.n));
+        }
+        statesLoaded = true;
+        populateStatesCountrySelect();
+        if (isStatesMode()) {
+          updateUI();
+        }
+      } catch (err) {
+        console.error("Failed to load states data:", err);
+      } finally {
+        statesLoadingPromise = null;
+      }
+    })();
+    return statesLoadingPromise;
+  }
+
+  function renderStatesCanvas() {
+    if (!statesCanvas || !isStatesMode()) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const targetW = Math.round(width * dpr);
+    const targetH = Math.round(height * dpr);
+    if (statesCanvas.width !== targetW || statesCanvas.height !== targetH) {
+      statesCanvas.width = targetW;
+      statesCanvas.height = targetH;
+    }
+    const ctx = statesCanvas.getContext("2d");
+    if (!ctx) return;
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+    if (!statesLoaded || !statesFeatures.length) return;
+
+    const isDark = document.documentElement.dataset.theme === "dark";
+    const palette = isDark ? STATES_PALETTE_DARK : STATES_PALETTE_LIGHT;
+    const canvasPath = d3.geoPath(globeProjection, ctx);
+
+    ctx.save();
+    ctx.beginPath();
+    canvasPath({ type: "Sphere" });
+    ctx.clip();
+
+    const hasCountryFocus = statesCountryFilter !== "ALL";
+    const borderColor = isDark ? "rgba(148, 163, 184, 0.34)" : "rgba(51, 65, 85, 0.32)";
+    const activeBorderColor = isDark ? "rgba(226, 232, 240, 0.72)" : "rgba(15, 23, 42, 0.65)";
+
+    // Draw background states (either all countries or dimmed non-selected countries)
+    ctx.lineWidth = hasCountryFocus ? 0.45 : 0.6;
+    ctx.strokeStyle = borderColor;
+    ctx.globalAlpha = hasCountryFocus ? 0.24 : 0.92;
+    for (const f of statesFeatures) {
+      const p = f.properties;
+      if (hasCountryFocus && p.c === statesCountryFilter) continue;
+      ctx.fillStyle = palette[p.clr % 8];
+      ctx.beginPath();
+      canvasPath(f);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // Draw active country's states crisply on top
+    if (hasCountryFocus) {
+      const activeList = statesByCountry.get(statesCountryFilter) || [];
+      ctx.globalAlpha = 1;
+      ctx.lineWidth = 1.05;
+      ctx.strokeStyle = activeBorderColor;
+      for (const f of activeList) {
+        const p = f.properties;
+        if (p.id === statesSelectedId) continue;
+        ctx.fillStyle = palette[p.clr % 8];
+        ctx.beginPath();
+        canvasPath(f);
+        ctx.fill();
+        ctx.stroke();
+      }
+
+      const countryObj = countries.find((c) => c.name === statesCountryFilter);
+      if (countryObj) {
+        ctx.strokeStyle = isDark ? "rgba(255, 255, 255, 0.75)" : "rgba(15, 23, 42, 0.78)";
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        canvasPath(countryObj);
+        ctx.stroke();
+      }
+    }
+
+    // Draw highlighted selected state cleanly on top
+    if (statesSelectedId) {
+      const sel = statesFeatures.find((s) => s.properties.id === statesSelectedId);
+      if (sel) {
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = isDark ? "#f59e0b" : "#fbbf24";
+        ctx.strokeStyle = isDark ? "#fef08a" : "#b45309";
+        ctx.lineWidth = 2.1;
+        ctx.beginPath();
+        canvasPath(sel);
+        ctx.fill();
+        ctx.stroke();
+      }
+    }
+
+    // Draw state labels cleanly on front hemisphere
+    if (statesShowLabels) {
+      const frontCenter = [-globeRotation[0], -globeRotation[1]];
+      let labelPool = [];
+      if (hasCountryFocus) {
+        labelPool = statesByCountry.get(statesCountryFilter) || [];
+      } else if (globeScaleMult >= 1.9) {
+        labelPool = statesFeatures.filter((_, idx) => idx % 2 === 0 || (statesSelectedId && statesFeatures[idx].properties.id === statesSelectedId));
+      } else if (statesSelectedId) {
+        const sel = statesFeatures.find((s) => s.properties.id === statesSelectedId);
+        if (sel) labelPool = [sel];
+      }
+
+      if (labelPool.length) {
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.lineJoin = "round";
+        const placedBoxes = [];
+
+        // Prioritize selected state first so its name never gets skipped
+        const ordered = [...labelPool].sort((a, b) => {
+          if (a.properties.id === statesSelectedId) return -1;
+          if (b.properties.id === statesSelectedId) return 1;
+          return (b.properties.area || 0) - (a.properties.area || 0);
+        });
+
+        for (const f of ordered) {
+          const p = f.properties;
+          const coords = [p.lon, p.lat];
+          if (!Number.isFinite(coords[0]) || !Number.isFinite(coords[1])) continue;
+          if (d3.geoDistance(coords, frontCenter) >= Math.PI / 2 - 0.14) continue;
+          const pt = globeProjection(coords);
+          if (!pt || !Number.isFinite(pt[0]) || !Number.isFinite(pt[1])) continue;
+
+          const isSel = p.id === statesSelectedId;
+          const fontSize = isSel ? 12 : globeScaleMult > 3 ? 10.5 : 9.5;
+          ctx.font = `${isSel ? "800" : "700"} ${fontSize}px ${getComputedStyle(document.documentElement).getPropertyValue("--font-family") || "sans-serif"}`;
+          const tw = ctx.measureText(p.n).width + 6;
+          const th = fontSize + 4;
+          const box = [pt[0] - tw / 2, pt[1] - th / 2, pt[0] + tw / 2, pt[1] + th / 2];
+
+          if (!isSel) {
+            const overlaps = placedBoxes.some(
+              (b) => !(box[2] < b[0] || box[0] > b[2] || box[3] < b[1] || box[1] > b[3])
+            );
+            if (overlaps) continue;
+          }
+          placedBoxes.push(box);
+
+          ctx.lineWidth = 3;
+          ctx.strokeStyle = isDark ? "rgba(11, 18, 32, 0.92)" : "rgba(255, 255, 255, 0.94)";
+          ctx.fillStyle = isSel
+            ? isDark
+              ? "#fde68a"
+              : "#92400e"
+            : isDark
+              ? "#f1f5f9"
+              : "#0f172a";
+          ctx.strokeText(p.n, pt[0], pt[1]);
+          ctx.fillText(p.n, pt[0], pt[1]);
+        }
+      }
+    }
+
+    ctx.restore();
+  }
+
+  function renderStateInfoCard() {
+    if (!stateInfoCard) return;
+    if (!isStatesMode() || !statesLoaded || (statesCountryFilter === "ALL" && !statesSelectedId)) {
+      stateInfoCard.hidden = true;
+      return;
+    }
+
+    const selState = statesSelectedId
+      ? statesFeatures.find((s) => s.properties.id === statesSelectedId)
+      : null;
+    const countryName = selState ? selState.properties.c : statesCountryFilter;
+    const siblings = statesByCountry.get(countryName) || [];
+    const activeState = selState || siblings[0];
+    if (!activeState) {
+      stateInfoCard.hidden = true;
+      return;
+    }
+
+    const p = activeState.properties;
+    if (stateCardType) stateCardType.textContent = p.t || "Division";
+    if (stateCardCode) stateCardCode.textContent = p.code || p.iso || "—";
+    if (stateCardName) stateCardName.textContent = p.n;
+    if (stateCardCountry) {
+      stateCardCountry.textContent = p.reg ? `${p.cd} · ${p.reg}` : `${p.cd} · ${p.cont}`;
+    }
+    if (stateCardCount) {
+      stateCardCount.textContent = `${siblings.length} division${siblings.length === 1 ? "" : "s"}`;
+    }
+    if (stateCardArea) {
+      stateCardArea.textContent = p.area ? `${Math.round(p.area).toLocaleString()} km²` : "—";
+    }
+    if (stateSiblingsHeading) {
+      stateSiblingsHeading.textContent = `Divisions in ${p.cd} (${siblings.length})`;
+    }
+    if (stateSiblingsList) {
+      stateSiblingsList.innerHTML = "";
+      for (const s of siblings) {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = `state-sibling-chip${s.properties.id === activeState.properties.id ? " active" : ""}`;
+        chip.textContent = s.properties.n;
+        chip.addEventListener("click", () => {
+          selectStateFeature(s, countryName, true);
+        });
+        stateSiblingsList.appendChild(chip);
+      }
+    }
+
+    stateInfoCard.hidden = false;
+  }
+
+  function selectStateFeature(stateFeat, countryName, shouldZoom = true) {
+    if (countryName) {
+      statesCountryFilter = countryName;
+    } else if (stateFeat) {
+      statesCountryFilter = stateFeat.properties.c;
+    }
+    statesSelectedId = stateFeat ? stateFeat.properties.id : null;
+    updateUI();
+    if (shouldZoom) {
+      if (stateFeat && Number.isFinite(stateFeat.properties.lon) && Number.isFinite(stateFeat.properties.lat)) {
+        const cObj = countries.find((c) => c.name === statesCountryFilter);
+        let targetScale = 3.2;
+        if (cObj) {
+          const focusFeat = getPrimaryPolygon(cObj);
+          const [[x0, y0], [x1, y1]] = pathGenerator.bounds(focusFeat);
+          const boxW = Math.max(4, x1 - x0);
+          const boxH = Math.max(4, y1 - y0);
+          targetScale = Math.min(6.5, Math.max(2.2, Math.min(180 / boxW, 180 / boxH)));
+        }
+        animateGlobeTo(stateFeat.properties.lon, stateFeat.properties.lat, targetScale);
+      } else if (statesCountryFilter !== "ALL") {
+        const cObj = countries.find((c) => c.name === statesCountryFilter);
+        if (cObj) zoomToTarget(cObj, 16);
+      }
+    }
+  }
+
+  function findStateAtEvent(event, countryNameHint = null) {
+    if (!statesLoaded || !isStatesMode()) return null;
+    const pt = d3.pointer(event, svg.node());
+    const lonLat = globeProjection.invert(pt);
+    if (!lonLat || !Number.isFinite(lonLat[0]) || !Number.isFinite(lonLat[1])) return null;
+
+    if (countryNameHint && statesByCountry.has(countryNameHint)) {
+      const list = statesByCountry.get(countryNameHint);
+      for (const f of list) {
+        if (d3.geoContains(f, lonLat)) return f;
+      }
+      // Nearest centroid inside same country as fallback for simplified borders
+      let nearest = list[0];
+      let bestDist = Infinity;
+      for (const f of list) {
+        const d = d3.geoDistance([f.properties.lon, f.properties.lat], lonLat);
+        if (d < bestDist) {
+          bestDist = d;
+          nearest = f;
+        }
+      }
+      return nearest || null;
+    }
+
+    for (const f of statesFeatures) {
+      if (d3.geoContains(f, lonLat)) return f;
+    }
+    return null;
+  }
+
+  function renderStatesSuggestions(queryText) {
+    if (!statesSuggestionsEl || !statesLoaded) return;
+    const q = stripLeadingThe(normalizeName(queryText));
+    if (!q) {
+      statesSuggestionsEl.hidden = true;
+      statesSuggestionsEl.innerHTML = "";
+      return;
+    }
+
+    const countryMatches = quizCountries
+      .filter((c) => normalizeName(c.displayName).includes(q) && statesByCountry.has(c.name))
+      .slice(0, 3)
+      .map((c) => ({ kind: "country", country: c }));
+
+    const stateMatches = statesFeatures
+      .filter(
+        (s) =>
+          normalizeName(s.properties.n).includes(q) ||
+          (s.properties.code && s.properties.code.toLowerCase().includes(q))
+      )
+      .slice(0, 6)
+      .map((s) => ({ kind: "state", state: s }));
+
+    const items = [...stateMatches, ...countryMatches].slice(0, 7);
+    if (!items.length) {
+      statesSuggestionsEl.hidden = true;
+      statesSuggestionsEl.innerHTML = "";
+      return;
+    }
+
+    statesSuggestionsEl.innerHTML = "";
+    for (const item of items) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "locate-chip";
+      if (item.kind === "country") {
+        const cnt = (statesByCountry.get(item.country.name) || []).length;
+        chip.textContent = `${item.country.displayName} (All ${cnt} divisions)`;
+        chip.addEventListener("click", () => {
+          if (statesSearchInput) statesSearchInput.value = item.country.displayName;
+          statesSuggestionsEl.hidden = true;
+          const list = statesByCountry.get(item.country.name) || [];
+          selectStateFeature(list[0] || null, item.country.name, true);
+        });
+      } else {
+        const sp = item.state.properties;
+        chip.textContent = `${sp.n} · ${sp.cd}`;
+        chip.addEventListener("click", () => {
+          if (statesSearchInput) statesSearchInput.value = sp.n;
+          statesSuggestionsEl.hidden = true;
+          selectStateFeature(item.state, sp.c, true);
+        });
+      }
+      statesSuggestionsEl.appendChild(chip);
+    }
+    statesSuggestionsEl.hidden = false;
+  }
+
   function updateUI() {
     saveCurrentUserData();
     const areaCountries = getAreaCountries(currentArea);
@@ -1845,17 +2288,66 @@
 
     if (guessDock) {
       guessDock.classList.toggle("is-upsc", isUpscMode());
-      guessDock.classList.toggle("is-atlas", isAtlasMode());
+      guessDock.classList.toggle("is-atlas", isAtlasMode() || isStatesMode());
     }
-    if (guessHeader) guessHeader.hidden = isUpscMode() || isAtlasMode();
-    if (feedbackEl) feedbackEl.hidden = isUpscMode() || isAtlasMode();
     if (upscCard) upscCard.hidden = !isUpscMode();
     if (upscPanel) upscPanel.hidden = !isUpscMode();
     if (atlasPanel) atlasPanel.hidden = !isAtlasMode();
     if (atlasInfoCard && !isAtlasMode()) atlasInfoCard.hidden = true;
-    if (guessForm) guessForm.hidden = isLocateMode() || isUpscMode() || isAtlasMode();
+    if (statesPanel) statesPanel.hidden = !isStatesMode();
+    if (statesCanvas) statesCanvas.hidden = !isStatesMode();
+    if (stateInfoCard && !isStatesMode()) stateInfoCard.hidden = true;
+    if (guessForm) guessForm.hidden = isLocateMode() || isUpscMode() || isAtlasMode() || isStatesMode();
+    if (guessHeader) guessHeader.hidden = isUpscMode() || isAtlasMode() || isStatesMode();
+    if (feedbackEl) feedbackEl.hidden = isUpscMode() || isAtlasMode() || isStatesMode();
     if (locatePanel) locatePanel.hidden = !isLocateMode();
-    if (zoomTargetBtn) zoomTargetBtn.hidden = isLocateMode() || isUpscMode() || isAtlasMode();
+    if (zoomTargetBtn) zoomTargetBtn.hidden = isLocateMode() || isUpscMode() || isAtlasMode() || isStatesMode();
+
+    if (isStatesMode()) {
+      const activeList =
+        statesCountryFilter !== "ALL" ? statesByCountry.get(statesCountryFilter) || [] : statesFeatures;
+      solvedCountEl.textContent = String(activeList.length);
+      totalCountEl.textContent = String(statesFeatures.length || 4383);
+      countriesGroup
+        .selectAll("path.country")
+        .attr("class", (d) => {
+          if (!d.quizEligible) return "country out-of-area";
+          if (statesCountryFilter !== "ALL" && d.name === statesCountryFilter) {
+            return "country in-area";
+          }
+          return "country in-area";
+        });
+      if (statesCountrySelect) {
+        statesCountrySelect.value = statesCountryFilter;
+      }
+      if (statesAllBtn) {
+        statesAllBtn.classList.toggle("active", statesCountryFilter === "ALL");
+      }
+      if (statesLabelsToggleBtn) {
+        statesLabelsToggleBtn.classList.toggle("active", statesShowLabels);
+        statesLabelsToggleBtn.setAttribute("aria-pressed", String(statesShowLabels));
+      }
+      if (statesSelectedPill) {
+        if (!statesLoaded) {
+          statesSelectedPill.textContent = "Loading global states...";
+        } else {
+          const selSt = statesSelectedId
+            ? statesFeatures.find((s) => s.properties.id === statesSelectedId)
+            : null;
+          if (selSt) {
+            statesSelectedPill.textContent = `${selSt.properties.n} · ${selSt.properties.cd}`;
+          } else if (statesCountryFilter !== "ALL") {
+            const cnt = (statesByCountry.get(statesCountryFilter) || []).length;
+            statesSelectedPill.textContent = `${statesCountryFilter} · ${cnt} division${cnt === 1 ? "" : "s"}`;
+          } else {
+            statesSelectedPill.textContent = `195 countries · ${statesFeatures.length} divisions`;
+          }
+        }
+      }
+      renderStateInfoCard();
+      renderStatesCanvas();
+      return;
+    }
 
     if (isAtlasMode()) {
       solvedCountEl.textContent = atlasShowLandmarks
@@ -2011,6 +2503,9 @@
     if (!isAtlasMode()) {
       atlasLayer.style("display", "none").selectAll("*").remove();
     }
+    if (isStatesMode()) {
+      ensureStatesLoaded();
+    }
 
     if (isGlobeView()) {
       svg.interrupt();
@@ -2027,7 +2522,7 @@
     }
     updateSpinButton();
 
-    if (!isUpscMode() && !isAtlasMode()) {
+    if (!isUpscMode() && !isAtlasMode() && !isStatesMode()) {
       const remaining = getRemainingCountries(area);
       if (remaining.length > 0) {
         pickNextTarget();
@@ -2038,7 +2533,7 @@
 
     updateUI();
     fitAreaView(area, true);
-    if (!isLocateMode() && !isUpscMode() && !isAtlasMode() && !countryInput.disabled) {
+    if (!isLocateMode() && !isUpscMode() && !isAtlasMode() && !isStatesMode() && !countryInput.disabled) {
       countryInput.focus();
     }
   }
@@ -2131,6 +2626,15 @@
     const inArea = isGlobalArea() || d.continent === activeCont;
     if (!inArea) return;
 
+    if (isStatesMode()) {
+      ensureStatesLoaded().then(() => {
+        const hit = findStateAtEvent(event, d.name);
+        const list = statesByCountry.get(d.name) || [];
+        selectStateFeature(hit || list[0] || null, d.name, true);
+      });
+      return;
+    }
+
     if (isAtlasMode()) {
       if (atlasShowLandmarks) {
         const lm = ATLAS_LANDMARKS.find((item) => item.countryName === d.name);
@@ -2160,6 +2664,17 @@
   function handleCountryMove(event, d) {
     if (isUpscMode() || !d.quizEligible || (isAtlasMode() && atlasShowLandmarks)) {
       tooltipEl.hidden = true;
+      return;
+    }
+    if (isStatesMode()) {
+      const rect = mapContainer.getBoundingClientRect();
+      const hit = findStateAtEvent(event, d.name);
+      tooltipEl.textContent = hit
+        ? `${hit.properties.n} · ${hit.properties.cd} (${hit.properties.t})`
+        : d.displayName;
+      tooltipEl.style.left = `${event.clientX - rect.left}px`;
+      tooltipEl.style.top = `${event.clientY - rect.top}px`;
+      tooltipEl.hidden = false;
       return;
     }
     const solved = getSolvedSet();
@@ -2288,6 +2803,7 @@
       renderAdminBroadcastBanner();
       selectArea("World");
       fitAreaView("World", false);
+      setTimeout(() => ensureStatesLoaded(), 800);
     } catch (err) {
       console.error("Failed to load map data:", err);
       setFeedback("wrong", "Could not load map data.");
@@ -2605,7 +3121,91 @@
     });
   }
 
+  function resetStatesView() {
+    statesCountryFilter = "ALL";
+    statesSelectedId = null;
+    if (statesSearchInput) statesSearchInput.value = "";
+    if (statesSuggestionsEl) statesSuggestionsEl.hidden = true;
+    updateUI();
+    fitAreaView("States", true);
+  }
+
+  if (statesCountrySelect) {
+    statesCountrySelect.addEventListener("change", () => {
+      const val = statesCountrySelect.value || "ALL";
+      if (val === "ALL") {
+        resetStatesView();
+        return;
+      }
+      const list = statesByCountry.get(val) || [];
+      selectStateFeature(list[0] || null, val, true);
+    });
+  }
+  if (statesAllBtn) statesAllBtn.addEventListener("click", resetStatesView);
+  if (stateCardWorld) stateCardWorld.addEventListener("click", resetStatesView);
+  if (stateCardClose) {
+    stateCardClose.addEventListener("click", () => {
+      statesSelectedId = null;
+      if (statesCountryFilter === "ALL" && stateInfoCard) {
+        stateInfoCard.hidden = true;
+      } else {
+        resetStatesView();
+      }
+    });
+  }
+  if (stateCardZoom) {
+    stateCardZoom.addEventListener("click", () => {
+      if (!isStatesMode()) return;
+      const sel = statesSelectedId
+        ? statesFeatures.find((s) => s.properties.id === statesSelectedId)
+        : null;
+      selectStateFeature(sel, statesCountryFilter, true);
+    });
+  }
+  if (statesLabelsToggleBtn) {
+    statesLabelsToggleBtn.addEventListener("click", () => {
+      statesShowLabels = !statesShowLabels;
+      updateUI();
+    });
+  }
+  if (statesSearchInput) {
+    statesSearchInput.addEventListener("input", () => {
+      renderStatesSuggestions(statesSearchInput.value);
+    });
+    statesSearchInput.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" || !statesLoaded) return;
+      event.preventDefault();
+      const q = stripLeadingThe(normalizeName(statesSearchInput.value));
+      if (!q) return;
+      const stateMatch = statesFeatures.find(
+        (s) =>
+          normalizeName(s.properties.n).includes(q) ||
+          (s.properties.code && s.properties.code.toLowerCase() === q)
+      );
+      if (stateMatch) {
+        statesSearchInput.value = stateMatch.properties.n;
+        if (statesSuggestionsEl) statesSuggestionsEl.hidden = true;
+        selectStateFeature(stateMatch, stateMatch.properties.c, true);
+        return;
+      }
+      const countryMatch = quizCountries.find(
+        (c) => normalizeName(c.displayName).includes(q) && statesByCountry.has(c.name)
+      );
+      if (countryMatch) {
+        statesSearchInput.value = countryMatch.displayName;
+        if (statesSuggestionsEl) statesSuggestionsEl.hidden = true;
+        const list = statesByCountry.get(countryMatch.name) || [];
+        selectStateFeature(list[0] || null, countryMatch.name, true);
+      }
+    });
+  }
+
   resetBtn.addEventListener("click", () => {
+    if (isStatesMode()) {
+      resetStatesView();
+      return;
+    }
+
     if (isAtlasMode()) {
       atlasSelectedId = null;
       atlasSelectedLandmarkId = null;
@@ -4013,6 +4613,10 @@
         }
         if (isAtlasMode() && atlasInfoCard && !atlasInfoCard.hidden) {
           clearAtlasSelection();
+          return;
+        }
+        if (isStatesMode() && stateInfoCard && !stateInfoCard.hidden) {
+          resetStatesView();
         }
       }
     });
@@ -4028,6 +4632,9 @@
         // Ignore storage failures
       }
       saveCurrentUserData();
+      if (isStatesMode()) {
+        renderStatesCanvas();
+      }
     });
   });
 
@@ -4041,6 +4648,9 @@
         // Ignore storage failures in restricted contexts
       }
       saveCurrentUserData();
+      if (isStatesMode()) {
+        renderStatesCanvas();
+      }
     });
   }
 
